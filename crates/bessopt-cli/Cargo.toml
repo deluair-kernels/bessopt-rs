@@ -1,0 +1,21 @@
+[package]
+name = "bessopt-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/deluair/bessopt-rs"
+
+[dependencies]
+bessopt-core = {path="../bessopt-core"}
+
+[[bin]]
+name = "bessopt"
+path = "src/main.rs"
+
+[[bin]]
+name = "rain-bench"
+path = "src/bench.rs"
+
+[[bin]]
+name = "dispatch-bench"
+path = "src/dispatch_bench.rs"

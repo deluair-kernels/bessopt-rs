@@ -1,0 +1,9 @@
+[package]
+name = "bessopt-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/deluair/bessopt-rs"
+
+[dependencies]
+highs = "2.4"
