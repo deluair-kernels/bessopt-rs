@@ -1,6 +1,7 @@
 //! Lossless LP specialization shared with the independent SciPy formulation.
-use bessopt_core::{Aging, Market, Plant};
+use bessopt_core::{Aging, Plant};
 use std::{hint::black_box, time::Instant};
+mod input;
 fn main() {
     let plant = Plant {
         mwh: 2.,
@@ -23,20 +24,7 @@ fn main() {
             tau_hours: 1.,
         },
     };
-    let market: Vec<_> = (0..24)
-        .map(|t| Market {
-            da: ((t * 29) % 97 - 15) as f64,
-            rt: ((t * 13) % 79 - 12) as f64,
-            fixed_da: None,
-            capacity: [3, 7, 11, 13].map(|j| ((t * j) % 17) as f64),
-            limit: [0.4, 0.5, 0.6, 0.7],
-            sustain: [0.25, 0.5, 0.75, 0.5],
-            mileage_price: [2., 1.],
-            mileage: [3., 2.],
-            duty: [0.2, 0.1],
-            ambient_k: 298.15,
-        })
-        .collect();
+    let market = input::markets(&std::env::args().nth(1).expect("market path")).unwrap();
     for run in 0..12 {
         let start = Instant::now();
         let report = plant.solve(black_box(&market)).unwrap();

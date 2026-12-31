@@ -30,6 +30,31 @@ pub struct Market {
     pub duty: [f64; 2],
     pub ambient_k: f64,
 }
+/// Fraction of the interval and normalized AGC setpoint (-1 down, +1 up).
+#[derive(Clone, Copy, Debug)]
+pub struct Pulse {
+    pub fraction: f64,
+    pub signal: f64,
+}
+impl Market {
+    fn default_pulses(&self) -> [Pulse; 3] {
+        let [u, d] = self.duty;
+        [
+            Pulse {
+                fraction: u,
+                signal: 1.,
+            },
+            Pulse {
+                fraction: d,
+                signal: -1.,
+            },
+            Pulse {
+                fraction: 1. - (u + d),
+                signal: 0.,
+            },
+        ]
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Award {
     pub da: f64,
@@ -46,6 +71,12 @@ pub struct Report {
     pub calendar_fade: f64,
     pub revenue: f64,
     pub net: f64,
+    pub throughput_mwh: f64,
+    pub peak_kelvin: f64,
+    pub rainflow_cuts: usize,
+    pub capacity_revenue: f64,
+    pub mileage_revenue: f64,
+    pub activation_revenue: f64,
 }
 impl Plant {
     fn validate(&self) -> Result<(), String> {
@@ -94,6 +125,8 @@ impl Plant {
                 .chain(&m.duty)
                 .any(|v| !v.is_finite() || *v < 0.)
             || m.duty.iter().sum::<f64>() > 1.
+            || !((m.da - m.rt) * self.hours).is_finite()
+            || !(0..4).all(|j| (m.price(j) * self.hours).is_finite())
         {
             return Err("invalid market interval".into());
         }
@@ -101,7 +134,20 @@ impl Plant {
     }
     /// Perfect foresight over the supplied intervals.
     pub fn solve(&self, market: &[Market]) -> Result<Report, String> {
-        self.run(market, |_| market, true)
+        self.run(market, |_| market, true, None)
+    }
+    /// Ordered signal overrides duty. Mileage ratios remain settlement inputs.
+    pub fn solve_signal(&self, market: &[Market], signal: &[Vec<Pulse>]) -> Result<Report, String> {
+        if signal.len() != market.len()
+            || signal.iter().any(|v| {
+                v.iter()
+                    .any(|p| !positive(p.fraction) || !(-1.0..=1.).contains(&p.signal))
+                    || (v.iter().map(|p| p.fraction).sum::<f64>() - 1.).abs() > 1e-12
+            })
+        {
+            return Err("invalid AGC signal or interval coverage".into());
+        }
+        self.run(market, |_| market, true, Some(signal))
     }
     /// Each vintage starts at the current interval. Current limits and DA locks
     /// must be known. Realized activation and prices can differ.
@@ -109,13 +155,14 @@ impl Plant {
         if actual.len() != vintages.len() {
             return Err("missing forecast vintage".into());
         }
-        self.run(actual, |i| &vintages[i], false)
+        self.run(actual, |i| &vintages[i], false, None)
     }
     fn run<'a>(
         &self,
         actual: &[Market],
         forecast: impl Fn(usize) -> &'a [Market],
         perfect: bool,
+        signal: Option<&[Vec<Pulse>]>,
     ) -> Result<Report, String> {
         self.validate()?;
         if actual.is_empty() {
@@ -123,11 +170,18 @@ impl Plant {
         }
         let mut history = History {
             soc: vec![self.initial_soc],
+            open: vec![self.initial_soc],
             hours: vec![0.],
             throughput: vec![0.],
             k: self.initial_k,
             calendar: 0.,
         };
+        let mut peak_kelvin = self.initial_k;
+        let mut rainflow_cuts = 0;
+        let mut capacity_revenue = 0.;
+        let mut mileage_revenue = 0.;
+        let mut activation_revenue = 0.;
+        let min_eta = self.curve.iter().map(|v| v[2]).fold(1., f64::min);
         let mut awards = Vec::with_capacity(actual.len());
         while awards.len() < actual.len() {
             let i = awards.len();
@@ -143,25 +197,33 @@ impl Plant {
             if f[0].limit != m.limit || f[0].sustain != m.sustain || f[0].fixed_da != m.fixed_da {
                 return Err("current physical inputs or commitments disagree".into());
             }
-            let plans = self.optimize(f, &history)?;
+            let (plans, cuts) = self.optimize(f, &history, signal)?;
+            rainflow_cuts += cuts;
             for plan in plans.into_iter().take(if perfect { f.len() } else { 1 }) {
                 let m = &actual[awards.len()];
                 let mut revenue = m.da * plan.da + m.rt * (plan.base - plan.da);
                 for (j, quantity) in plan.anc.iter().enumerate() {
-                    revenue += quantity * m.price(j)
+                    revenue += quantity * m.price(j);
+                    capacity_revenue += quantity * m.capacity[j] * self.hours;
+                    if j >= 2 {
+                        mileage_revenue +=
+                            quantity * m.mileage_price[j - 2] * m.mileage[j - 2] * self.hours;
+                    }
                 }
-                let [u, d] = m.duty;
-                for (duty, ac) in [
-                    (u, plan.base + plan.anc[2]),
-                    (d, plan.base - plan.anc[3]),
-                    (1. - (u + d), plan.base),
-                ] {
-                    if duty <= 0. {
+                let foot = (0..3).map(|j| plan.anc[j] * m.sustain[j]).sum::<f64>() / min_eta;
+                let head = plan.anc[3] * m.sustain[3];
+                let defaults = m.default_pulses();
+                let pulses = signal.map_or(&defaults[..], |v| &v[awards.len()][..]);
+                for &Pulse { fraction, signal } in pulses {
+                    if fraction <= 0. {
                         continue;
                     }
-                    let h = self.hours * duty;
+                    let ac = plan.base + signal * plan.anc[if signal >= 0. { 2 } else { 3 }];
+                    let h = self.hours * fraction;
                     let dc = self.dc_power(ac)?;
-                    revenue += (ac - plan.base) * m.rt * h / self.hours;
+                    let activation = (ac - plan.base) * m.rt * fraction;
+                    revenue += activation;
+                    activation_revenue += activation * self.hours;
                     let s = *history.soc.last().unwrap();
                     let next = s - h * dc / self.mwh;
                     if !(-1e-6..=1.000001).contains(&next) {
@@ -173,20 +235,20 @@ impl Plant {
                     history.calendar +=
                         self.aging
                             .calendar((k + history.k) / 2., (s + next) / 2., h);
+                    if foot > self.mwh * next + 1e-6 || head > self.mwh * (1. - next) + 1e-6 {
+                        return Err(format!("reserve shortfall at interval {}", awards.len()));
+                    }
+                    peak_kelvin = peak_kelvin.max(k);
                     history.k = k;
-                    history.soc.push(next.clamp(0., 1.));
+                    let next = next.clamp(0., 1.);
+                    if !perfect && self.replacement_cost * self.aging.full_cycle > 0. {
+                        crate::rain::advance(&mut history.open, next);
+                    }
+                    history.soc.push(next);
                     history.hours.push(history.hours.last().unwrap() + h);
                     history
                         .throughput
                         .push(history.throughput.last().unwrap() + h * dc.abs() / self.mwh);
-                }
-                let end = *history.soc.last().unwrap();
-                let min_eta = self.curve.iter().map(|v| v[2]).fold(1., f64::min);
-                let foot = (0..3).map(|j| plan.anc[j] * m.sustain[j]).sum::<f64>() / min_eta;
-                if foot > self.mwh * end + 1e-6
-                    || plan.anc[3] * m.sustain[3] > self.mwh * (1. - end) + 1e-6
-                {
-                    return Err(format!("reserve shortfall at interval {}", awards.len()));
                 }
                 awards.push(Award {
                     da: plan.da,
@@ -206,7 +268,17 @@ impl Plant {
         )?;
         let revenue = awards.iter().map(|a| a.revenue).sum::<f64>();
         let net = revenue - self.replacement_cost * (cycle_fade + history.calendar);
-        if !net.is_finite() {
+        if ![
+            net,
+            capacity_revenue,
+            mileage_revenue,
+            activation_revenue,
+            peak_kelvin,
+            history.throughput.last().unwrap() * self.mwh,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+        {
             return Err("nonfinite settlement".into());
         }
         Ok(Report {
@@ -215,10 +287,17 @@ impl Plant {
             calendar_fade: history.calendar,
             revenue,
             net,
+            peak_kelvin,
+            rainflow_cuts,
+            capacity_revenue,
+            mileage_revenue,
+            activation_revenue,
+            throughput_mwh: history.throughput.last().unwrap() * self.mwh,
         })
     }
 }
 struct History {
+    open: Vec<f64>,
     soc: Vec<f64>,
     hours: Vec<f64>,
     throughput: Vec<f64>,
@@ -292,7 +371,12 @@ impl Plant {
         p.add_row(0.0..=0., b);
         dc
     }
-    fn optimize(&self, market: &[Market], history: &History) -> Result<Vec<Plan>, String> {
+    fn optimize(
+        &self,
+        market: &[Market],
+        history: &History,
+        signal: Option<&[Vec<Pulse>]>,
+    ) -> Result<(Vec<Plan>, usize), String> {
         let mut p = RowProblem::default();
         let (power, h, e) = (self.mw, self.hours, self.mwh);
         let a = self.aging;
@@ -302,25 +386,27 @@ impl Plant {
         let mut temp = p.add_column(0., history.k..=history.k);
         let mut states = Vec::new();
         let mut vars = Vec::new();
-        // Eliminate redundant conversion and thermal variables when their
-        // values cannot affect the objective or feasibility.
         let lossless = self.curve.iter().all(|k| k[1] == 1. && k[2] == 1.)
             && (self.replacement_cost == 0. || (a.full_cycle == 0. && a.annual == 0.));
-        for m in market {
+        for (i, m) in market.iter().enumerate() {
             let da = p.add_column(
                 (m.da - m.rt) * h,
                 m.fixed_da.map_or(-power..=power, |x| x..=x),
             );
+            let defaults = m.default_pulses();
+            let pulses = signal.map_or(&defaults[..], |v| &v[i][..]);
             let base = p.add_column(if lossless { m.rt * h } else { 0. }, -power..=power);
             p.add_row(-power..=power, [(base, 1.), (da, -1.)]);
+            let mut activation = [0.; 4];
+            if lossless {
+                for pulse in pulses {
+                    activation[if pulse.signal > 0. { 2 } else { 3 }] +=
+                        pulse.signal * pulse.fraction;
+                }
+            }
             let anc = std::array::from_fn(|j| {
-                let activated = if lossless {
-                    [0., 0., m.duty[0], -m.duty[1]][j]
-                } else {
-                    0.
-                };
                 p.add_column(
-                    (m.price(j) + activated * m.rt) * h,
+                    (m.price(j) + activation[j] * m.rt) * h,
                     0.0..=m.limit[j].min(power),
                 )
             });
@@ -328,56 +414,64 @@ impl Plant {
             p.add_row(..=power, [(base, 1.), (spin, 1.), (ns, 1.), (up, 1.)]);
             p.add_row(-power.., [(base, 1.), (down, -1.)]);
 
-            let start = soc;
-            if lossless {
-                let [u, d] = m.duty;
-                soc = p.add_column(0., 0.0..=1.);
+            let reserve = |p: &mut RowProblem, s: Col| {
                 p.add_row(
-                    0.0..=0.,
+                    0.0..,
                     [
-                        (soc, e),
-                        (start, -e),
-                        (base, h),
-                        (up, u * h),
-                        (down, -d * h),
+                        (s, e),
+                        (spin, -m.sustain[0] / min_eta),
+                        (ns, -m.sustain[1] / min_eta),
+                        (up, -m.sustain[2] / min_eta),
                     ],
                 );
-                if u > 0. && u < 1. {
-                    p.add_row(0.0..=e, [(start, e), (base, -u * h), (up, -u * h)]);
+                p.add_row(..=e, [(s, e), (down, m.sustain[3])]);
+            };
+            reserve(&mut p, soc);
+            let start = soc;
+            let (mut elapsed, mut u, mut d) = (0., 0., 0.);
+            for &Pulse { fraction, signal } in pulses {
+                if fraction <= 0. {
+                    continue;
                 }
-                if d > 0. && u + d < 1. {
+                let dt = fraction * h;
+                if lossless {
+                    // Substitute intermediate energy directly into the
+                    // two reserve constraints, eliminating pulse variables.
+                    elapsed += dt;
+                    u += signal.max(0.) * dt;
+                    d += signal.min(0.) * dt;
                     p.add_row(
-                        0.0..=e,
+                        0.0..,
                         [
                             (start, e),
-                            (base, -(u + d) * h),
-                            (up, -u * h),
-                            (down, d * h),
+                            (base, -elapsed),
+                            (spin, -m.sustain[0]),
+                            (ns, -m.sustain[1]),
+                            (up, -u - m.sustain[2]),
+                            (down, -d),
                         ],
                     );
-                }
-            } else {
-                for (j, duty) in [m.duty[0], m.duty[1], 1. - (m.duty[0] + m.duty[1])]
-                    .into_iter()
-                    .enumerate()
-                {
-                    if duty <= 0. {
-                        continue;
-                    }
-                    let dt = duty * h;
+                    p.add_row(
+                        ..=e,
+                        [
+                            (start, e),
+                            (base, -elapsed),
+                            (up, -u),
+                            (down, m.sustain[3] - d),
+                        ],
+                    );
+                } else {
                     let ac = p.add_column(m.rt * dt, -power..=power);
-                    let mut link = vec![(ac, 1.), (base, -1.)];
-                    if j < 2 {
-                        link.push((anc[j + 2], if j == 0 { -1. } else { 1. }))
-                    }
-                    p.add_row(0.0..=0., link);
+                    let reg = if signal >= 0. { up } else { down };
+                    p.add_row(0.0..=0., [(ac, 1.), (base, -1.), (reg, -signal)]);
                     let dc = self.convert(&mut p, ac, dt);
                     let next = p.add_column(0., 0.0..=1.);
                     p.add_row(0.0..=0., [(next, 1.), (soc, -1.), (dc, dt / e)]);
                     let k = p.add_column(0., 0.0..);
                     let decay = (-dt / a.tau_hours).exp();
-                    let heat = (1. - decay) * a.thermal_k_per_mw;
-                    let bias = (1. - decay) * m.ambient_k;
+                    let response = -(-dt / a.tau_hours).exp_m1();
+                    let heat = response * a.thermal_k_per_mw;
+                    let bias = response * m.ambient_k;
                     p.add_row(
                         bias..=bias,
                         [(k, 1.), (temp, -decay), (dc, -heat), (ac, heat)],
@@ -406,19 +500,15 @@ impl Plant {
                     states.push(next);
                     soc = next;
                     temp = k;
+                    reserve(&mut p, soc);
                 }
             }
-            for s in [start, soc] {
+            if lossless {
+                soc = p.add_column(0., 0.0..=1.);
                 p.add_row(
-                    0.0..,
-                    [
-                        (s, e),
-                        (spin, -m.sustain[0] / min_eta),
-                        (ns, -m.sustain[1] / min_eta),
-                        (up, -m.sustain[2] / min_eta),
-                    ],
+                    0.0..=0.,
+                    [(soc, e), (start, -e), (base, elapsed), (up, u), (down, d)],
                 );
-                p.add_row(..=e, [(s, e), (down, m.sustain[3])]);
             }
             vars.push(Vars { da, base, anc });
         }
@@ -428,16 +518,17 @@ impl Plant {
         let wear = p.add_column(-1., 0.0..);
         let scale = self.replacement_cost * a.full_cycle;
         let mut rain = Rainflow::default();
-        let mut x = history.soc.clone();
+        // Closed cycles add a constant to every candidate. Carry only
+        // unresolved reversals into the next MPC solve.
+        let mut x = history.open.clone();
         let offset = x.len();
         let mut g = vec![0.; offset + states.len()];
-        for _ in 0..256 {
-            let mut model = p
-                .clone()
-                .try_optimise(Sense::Maximise)
-                .map_err(|err| format!("invalid model {err:?}"))?;
-            model.set_option("mip_rel_gap", 1e-7);
-            model.set_option("threads", 1);
+        let mut model = p
+            .try_optimise(Sense::Maximise)
+            .map_err(|err| format!("invalid model {err:?}"))?;
+        model.set_option("mip_rel_gap", 1e-7);
+        model.set_option("threads", 1);
+        for cuts in 0..256 {
             let solved = model
                 .try_solve()
                 .map_err(|err| format!("solver error {err:?}"))?;
@@ -468,18 +559,23 @@ impl Plant {
                         rhs -= u * x[offset + i];
                         row.push((s, -u));
                     }
-                    p.add_row(rhs.., row);
+                    model = solved.into();
+                    model
+                        .try_add_row(rhs.., row)
+                        .map_err(|e| format!("invalid rainflow cut {e:?}"))?;
                     continue;
                 }
             }
-            return Ok(vars
-                .iter()
-                .map(|v| Plan {
-                    da: val(v.da),
-                    base: val(v.base),
-                    anc: v.anc.map(val),
-                })
-                .collect());
+            return Ok((
+                vars.iter()
+                    .map(|v| Plan {
+                        da: val(v.da),
+                        base: val(v.base),
+                        anc: v.anc.map(val),
+                    })
+                    .collect(),
+                cuts,
+            ));
         }
         Err("rainflow cut limit reached".into())
     }

@@ -1,19 +1,35 @@
-use bessopt_core::squared_ranges;
+use bessopt_core::grid::{Grid, Screen};
 use std::{hint::black_box, time::Instant};
+
 fn main() {
-    let n = 1 << 20;
-    let tri = |i: usize, p: usize| (i % p).min(p - i % p);
-    let x: Vec<_> = (0..=n)
-        .map(|i| (tri(i, 4096) + 2 * tri(i, 238) + 4 * tri(i, 30) + 8 * tri(i, 6)) as f64 / 4096.)
+    let inputs: Vec<_> = std::env::args()
+        .skip(1)
+        .map(|p| Grid::read(p).unwrap().daily_requests(5000., 0.95).unwrap())
         .collect();
-    let mut scratch = vec![0.; x.len()];
+    // Refuse to time different preprocessed inputs across engines.
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes).unwrap();
+    assert!(inputs
+        .iter()
+        .flatten()
+        .flat_map(|v| v.to_ne_bytes())
+        .eq(bytes));
+    let durations: [f64; 24] = std::array::from_fn(|i| 1. + i as f64 * 0.5);
+    let mut screen = Screen::default();
+    let mut out = vec![[0.; 24]; inputs.len()];
     for run in 0..12 {
-        let start = Instant::now();
-        let sum = squared_ranges(black_box(&x), &mut scratch);
-        black_box(sum);
-        let ns = start.elapsed().as_nanos();
+        let t = Instant::now();
+        for (x, y) in black_box(&inputs).iter().zip(&mut out) {
+            screen.damage(x, &durations, y).unwrap();
+        }
+        black_box(&out);
+        let ns = t.elapsed().as_nanos();
         if run >= 3 {
-            println!("{ns} {sum:.17}")
+            print!("{ns}");
+            for v in out.iter().flatten() {
+                print!(" {v:.17}")
+            }
+            println!();
         }
     }
 }

@@ -1,51 +1,38 @@
-use bessopt_core::{augment, Aging, Market, Plant};
-use std::{env, fs, process::ExitCode};
-fn rows(path: &str, n: usize) -> Result<Vec<Vec<f64>>, String> {
-    fs::read_to_string(path)
-        .map_err(|e| format!("{path} {e}"))?
-        .lines()
-        .enumerate()
-        .filter(|(_, l)| !l.trim().is_empty() && !l.trim().starts_with('#'))
-        .map(|(i, l)| {
-            let r: Vec<_> = l
-                .split(',')
-                .filter_map(|s| s.trim().parse::<f64>().ok().filter(|v| v.is_finite()))
-                .collect();
-            if r.len() != n || l.split(',').count() != n {
-                return Err(format!("{path} line {} expected {n} finite numbers", i + 1));
-            }
-            Ok(r)
-        })
-        .collect()
-}
-fn markets(path: &str) -> Result<Vec<Market>, String> {
-    rows(path, 23)?
-        .iter()
-        .map(|r| {
-            let pair = |i: usize| [r[i], r[i + 1]];
-            let four = |i: usize| [r[i], r[i + 1], r[i + 2], r[i + 3]];
-            Ok(Market {
-                da: r[0],
-                rt: r[1],
-                fixed_da: match r[2] {
-                    0. => None,
-                    1. => Some(r[3]),
-                    _ => return Err("lock must be 0/1".into()),
-                },
-                capacity: four(4),
-                limit: four(8),
-                sustain: four(12),
-                mileage_price: pair(16),
-                mileage: pair(18),
-                duty: pair(20),
-                ambient_k: r[22],
-            })
-        })
-        .collect()
-}
+use bessopt_core::{augment, Aging, Plant};
+use std::{env, process::ExitCode};
+mod input;
+use input::{markets, rows};
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().skip(1).collect();
-    if args.first().is_some_and(|s| s == "augment") && args.len() == 5 {
+    if let [mode, file, arg] = args.as_slice() {
+        if mode == "forecast" || mode == "screen" {
+            let grid = bessopt_core::grid::Grid::read(file)?;
+            eprintln!("hours={} reconstructed={}", grid.net.len(), grid.repaired);
+            if mode == "forecast" {
+                let fit = grid.forecast(arg.parse().map_err(|_| "invalid split")?)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&fit).map_err(|e| e.to_string())?
+                );
+            } else {
+                let req = grid.daily_requests(arg.parse().map_err(|_| "invalid MW")?, 0.95)?;
+                let mut screen = bessopt_core::grid::Screen::default();
+                let d: [f64; 24] = std::array::from_fn(|i| 1. + i as f64 / 2.);
+                let mut out = [0.; 24];
+                screen.damage(&req, &d, &mut out)?;
+                println!("hours,squared_depth");
+                for (h, v) in d.into_iter().zip(out) {
+                    println!("{h},{v}")
+                }
+            }
+            return Ok(());
+        }
+    }
+    if args
+        .first()
+        .is_some_and(|s| s == "augment" || s == "vintages")
+        && args.len() == 5
+    {
         let num = |i: usize| {
             args[i]
                 .parse::<f64>()
@@ -53,7 +40,12 @@ fn run() -> Result<(), String> {
         };
         let losses: Vec<_> = rows(&args[4], 1)?.iter().map(|r| r[0]).collect();
         println!("year,before_mwh,added_mwh,installed_mwh,soh");
-        for (i, y) in augment(num(1)?, num(2)?, num(3)?, &losses)?
+        let sizing = if args[0] == "vintages" {
+            bessopt_core::augment_vintages
+        } else {
+            augment
+        };
+        for (i, y) in sizing(num(1)?, num(2)?, num(3)?, &losses)?
             .iter()
             .enumerate()
         {
@@ -70,7 +62,7 @@ fn run() -> Result<(), String> {
     }
     if !(3..=4).contains(&args.len()) {
         return Err(
-            "usage: bessopt PLANT CURVE MARKET [VINTAGE_DIR] | augment INITIAL TARGET BLOCK LOSSES"
+            "usage: bessopt PLANT CURVE MARKET [VINTAGE_DIR or SIGNAL.json] | augment or vintages INITIAL TARGET BLOCK LOSSES | screen GRID MW | forecast GRID SPLIT"
                 .into(),
         );
     }
@@ -108,10 +100,25 @@ fn run() -> Result<(), String> {
     };
     let actual = markets(&args[2])?;
     let report = if let Some(dir) = args.get(3) {
-        let forecasts = (0..actual.len())
-            .map(|i| markets(&format!("{dir}/{i}.csv")))
-            .collect::<Result<Vec<_>, _>>()?;
-        plant.mpc(&actual, &forecasts)?
+        if dir.ends_with(".json") {
+            let data: Vec<Vec<[f64; 2]>> =
+                serde_json::from_slice(&std::fs::read(dir).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            let pulses: Vec<Vec<_>> = data
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|[fraction, signal]| bessopt_core::Pulse { fraction, signal })
+                        .collect()
+                })
+                .collect();
+            plant.solve_signal(&actual, &pulses)?
+        } else {
+            let forecasts = (0..actual.len())
+                .map(|i| markets(&format!("{dir}/{i}.csv")))
+                .collect::<Result<Vec<_>, _>>()?;
+            plant.mpc(&actual, &forecasts)?
+        }
     } else {
         plant.solve(&actual)?
     };
@@ -126,6 +133,15 @@ fn run() -> Result<(), String> {
     eprintln!(
         "revenue={} cycle_fade={} calendar_fade={} net={}",
         report.revenue, report.cycle_fade, report.calendar_fade, report.net
+    );
+    eprintln!(
+        "throughput_mwh={} peak_kelvin={} rainflow_cuts={} capacity={} mileage={} activation={}",
+        report.throughput_mwh,
+        report.peak_kelvin,
+        report.rainflow_cuts,
+        report.capacity_revenue,
+        report.mileage_revenue,
+        report.activation_revenue
     );
     Ok(())
 }

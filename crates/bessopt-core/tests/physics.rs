@@ -208,3 +208,147 @@ fn depth_cost_matches_grid_search() {
     }
     near(p.solve(&prices.map(m)).unwrap().net, best);
 }
+
+#[test]
+fn ordered_agc_reserves_bind_inside_interval() {
+    let mut p = plant();
+    p.terminal_soc = Some(0.5);
+    let mut a = m(0.);
+    a.limit = [0., 0., 1., 1.];
+    a.capacity = [0., 0., 99., 99.];
+    a.mileage_price = [1., 1.];
+    a.mileage = [1., 1.];
+    a.sustain = [0., 0., 1., 1.];
+    let pulse = |signal| Pulse {
+        fraction: 0.5,
+        signal,
+    };
+    for dir in [1., -1.] {
+        let path = vec![pulse(dir), pulse(-dir)];
+        let r = p.solve_signal(&[a], &[path]).unwrap();
+        near(r.revenue, 160.);
+        near(r.capacity_revenue, 158.4);
+        near(r.mileage_revenue, 1.6);
+        near(r.throughput_mwh, 0.8);
+        near(r.awards[0].ancillary[if dir > 0. { 2 } else { 3 }], 0.6);
+        near(r.awards[0].soc, 0.5);
+    }
+    a.duty = [0.5, 0.5];
+    near(p.solve(&[a]).unwrap().revenue, 160.);
+    p.replacement_cost = 1.;
+    near(p.solve(&[a]).unwrap().revenue, 160.);
+    assert!(p.solve_signal(&[a], &[vec![pulse(1.)]]).is_err());
+    assert!(p
+        .solve_signal(&[a], &[vec![pulse(2.), pulse(-1.)]])
+        .is_err());
+}
+
+#[test]
+fn partial_activation_and_surprise_shortfall() {
+    let mut a = m(10.);
+    a.limit = [0., 0., 1., 1.];
+    a.capacity = [0., 0., 100., 100.];
+    a.sustain = [0., 0., 1., 1.];
+    let mut p = plant();
+    p.terminal_soc = Some(0.5);
+    let r = p
+        .solve_signal(
+            &[a],
+            &[vec![Pulse {
+                fraction: 1.,
+                signal: 0.35,
+            }]],
+        )
+        .unwrap();
+    near(r.activation_revenue, 3.5);
+    near(r.throughput_mwh, 0.);
+    let mut actual = a;
+    actual.duty = [0.5, 0.5];
+    assert!(p
+        .mpc(&[actual], &[vec![a]])
+        .unwrap_err()
+        .contains("reserve shortfall"));
+}
+
+#[test]
+fn cohort_sizing_and_small_shortfall() {
+    let y = augment_vintages(100., 100., 1., &[0.1, 0.2]).unwrap();
+    near(y[0].added_mwh, 10.);
+    near(y[1].before_add_mwh, 81.);
+    near(y[1].added_mwh, 19.);
+    near(y[1].soh, 100. / 129.);
+    assert_eq!(
+        augment(100., 100. + 1e-11, 1., &[0.]).unwrap()[0].added_mwh,
+        1.
+    );
+    assert!(augment_vintages(100., 100., 1., &[f64::NAN]).is_err());
+}
+
+#[test]
+fn empirical_screen_matches_hourly_replay() {
+    let mut screen = grid::Screen::default();
+    for region in ["ercot", "pjm"] {
+        let path = format!(
+            "{}/../../data/{region}_hourly_2025.csv",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let grid = grid::Grid::read(path).unwrap();
+        assert_eq!((grid.net.len(), grid.repaired), (8760, 0));
+        let x = grid.daily_requests(5000., 0.95).unwrap();
+        let durations: [f64; 24] = std::array::from_fn(|i| 1. + i as f64 * 0.5);
+        let mut out = [0.; 24];
+        screen.damage(&x, &durations, &mut out).unwrap();
+        for (hours, damage) in durations.into_iter().zip(out) {
+            let mut soc = vec![0.5];
+            for request in &x {
+                soc.push((soc.last().unwrap() + request / hours).clamp(0., 1.));
+            }
+            let mut reference = 0.;
+            Rainflow::default().count(&soc, |c| reference += c.weight * c.range * c.range);
+            assert!((damage - reference).abs() < 1e-10);
+        }
+    }
+    let mut out = [1.];
+    screen.damage(&[0.; 48], &[2.], &mut out).unwrap();
+    assert_eq!(out, [0.]);
+    assert!(screen.damage(&[1.], &[0.], &mut out).is_err());
+    assert!(screen.damage(&[f64::NAN], &[2.], &mut out).is_err());
+}
+
+#[test]
+fn grid_identity_and_gaps() {
+    let file =
+        |ext: &str| std::env::temp_dir().join(format!("bessopt-{}.{}", std::process::id(), ext));
+    let csv = file("csv");
+    let json = file("json");
+    let header = "hour_idx,lst_timestamp,demand_mw,wind_mw,solar_mw,vre_mw";
+    std::fs::write(
+        &csv,
+        format!("{header}\n0,2025-01-01 00:00,100,NaN,2,5\n1,2025-01-01 01:00,85,10,2,"),
+    )
+    .unwrap();
+    let g = grid::Grid::read(&csv).unwrap();
+    assert_eq!(g.repaired, 2);
+    assert_eq!(g.net, [95., 73.]);
+    assert!(g.forecast(24).is_err());
+    assert!(g.daily_requests(50., 0.9).is_err());
+    std::fs::write(&json,r#"[{"hour_idx":0,"lst_timestamp":"2025-01-01 00:00","demand_mw":100,"wind_mw":3,"solar_mw":null,"vre_mw":5}]"#).unwrap();
+    assert_eq!(grid::Grid::read(&json).unwrap().solar, [2.]);
+    for bad in [
+        "2,2025-01-01 01:00,1,2,3,5",
+        "1,2025-01-01 01:00,NA,2,3,5",
+        "1,2025-01-01 01:00,1,2,3,6",
+        "1,2025-01-01 01:00,1,,,5",
+        "1,2025-01-01 00:00,1,2,3,5",
+        "1,2025-01-01 02:00,1,2,3,5",
+    ] {
+        std::fs::write(
+            &csv,
+            format!("{header}\n0,2025-01-01 00:00,100,3,2,5\n{bad}"),
+        )
+        .unwrap();
+        assert!(grid::Grid::read(&csv).is_err());
+    }
+    std::fs::remove_file(csv).unwrap();
+    std::fs::remove_file(json).unwrap();
+}

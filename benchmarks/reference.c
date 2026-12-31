@@ -1,54 +1,73 @@
-#include <stdio.h>
-#include <stdlib.h>
+// Same monotone-run compression, clipped state update and three-point stack.
 #include <math.h>
+#include <stdio.h>
 #include <time.h>
-#define N (1u << 20)
-static double x[N+1];
-static size_t stack[N+1];
-static inline int tri(int i,int p) {return i%p < p-i%p ? i%p : p-i%p;}
-static inline void push(size_t *len,size_t i,double *sum) {
-    size_t n=*len;
-    stack[n++]=i;
-    while(n>=3){
-        size_t a=stack[n-3],b=stack[n-2],c=stack[n-1];
-        double d=x[b]-x[a];
-        if(fabs(d)>fabs(x[c]-x[b]))break;
-        *sum+=(n==3?0.5:1.0)*d*d;
-        if(n==3){stack[0]=b;stack[1]=c;n=2;}
-        else{stack[n-3]=c;n-=2;}
+
+enum { HOURS=8760, REGIONS=2, CASES=24 };
+static double requests[REGIONS][HOURS], runs[HOURS], stack[HOURS+1];
+static double out[REGIONS][CASES];
+
+static double damage(int count, double duration) {
+    double top=.5, sum=0, scale=1/duration;
+    int n=0;
+    for(int i=0;i<count;i++){
+        double v=fmin(1.,fmax(0.,top+runs[i]*scale));
+        while(n>0){
+            double d=top-stack[n-1];
+            if(fabs(d)>fabs(v-top)) break;
+            if(n==1){
+                sum+=.5*d*d;
+                n=0;
+                break;
+            }
+            sum+=d*d;
+            n-=2;
+            top=stack[n];
+        }
+        stack[n++]=top;
+        top=v;
     }
-    *len=n;
-}
-static double count(void){
-    size_t n=1;
-    stack[0]=0;
-    double dir=0,sum=0;
-    for(size_t i=1;i<=N;i++){
-        double d=x[i]-x[i-1];
-        if(d==0)continue;
-        if(dir*d<0)push(&n,i-1,&sum);
-        dir=d;
-    }
-    if(dir!=0)push(&n,N,&sum);
-    for(size_t i=1;i<n;i++){
-        double d=x[stack[i]]-x[stack[i-1]];
-        sum+=0.5*d*d;
+    while(n>0){
+        double d=top-stack[--n];
+        sum+=.5*d*d;
+        top=stack[n];
     }
     return sum;
 }
+
 static long long now(void){
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC,&t);
     return 1000000000LL*t.tv_sec+t.tv_nsec;
 }
 int main(void){
-    for(int i=0;i<=(int)N;i++)
-        x[i]=(tri(i,4096)+2*tri(i,238)+4*tri(i,30)+8*tri(i,6))/4096.;
-    for(int run=0;run<12;run++){
-        long long t=now();
-        volatile double sum=count();
-        long long ns=now()-t;
-        if(run>=3)printf("%lld %.17f\n",ns,sum);
+    if(fread(requests,sizeof(requests),1,stdin)!=1)return 1;
+    for(int rep=0;rep<12;rep++){
+        __asm__ volatile("" ::: "memory");
+        long long start=now();
+        for(int r=0;r<REGIONS;r++){
+            int n=0;
+            double run=0;
+            for(int i=0;i<HOURS;i++){
+                double x=requests[r][i];
+                if(!isfinite(x))return 2;
+                if(x==0)continue;
+                if(run!=0 && (x>0)!=(run>0)){
+                    runs[n++]=run;
+                    run=0;
+                }
+                run+=x;
+            }
+            runs[n++]=run;
+            for(int i=0;i<CASES;i++)out[r][i]=damage(n,1.+.5*i);
+        }
+        __asm__ volatile("" ::: "memory");
+        long long ns=now()-start;
+        if(rep>=3){
+            printf("%lld",ns);
+            for(int r=0;r<REGIONS;r++)
+                for(int i=0;i<CASES;i++)printf(" %.17g",out[r][i]);
+            puts("");
+        }
     }
-    return 0;
 }

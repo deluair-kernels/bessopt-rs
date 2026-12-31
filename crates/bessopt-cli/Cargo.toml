@@ -7,6 +7,7 @@ repository = "https://github.com/deluair/bessopt-rs"
 
 [dependencies]
 bessopt-core = {path="../bessopt-core"}
+serde_json = "1"
 
 [[bin]]
 name = "bessopt"

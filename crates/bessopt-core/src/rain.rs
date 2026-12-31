@@ -202,9 +202,8 @@ fn reduce(stack: &mut [f64], n: &mut usize, top: &mut f64, v: f64, sum: &mut f64
         }
         if *n == 1 {
             *sum += 0.5 * d * d;
-            stack[0] = *top;
-            *top = v;
-            return;
+            *n = 0;
+            break;
         }
         *sum += d * d;
         *n -= 2;
@@ -213,4 +212,114 @@ fn reduce(stack: &mut [f64], n: &mut usize, top: &mut f64, v: f64, sum: &mut f64
     stack[*n] = *top;
     *n += 1;
     *top = v;
+}
+
+// Nonzero runs alternate in sign. A run starting at a saturated boundary
+// always moves back into the feasible interval.
+pub(crate) fn saturated_damage(runs: &[f64], duration: f64, stack: &mut [f64]) -> f64 {
+    // Cache the newest pair. On a full cycle the older pair is
+    // restored from scratch. On a half cycle neither value spills.
+    let mut prev = 0.5;
+    // Mirror the trajectory when the first request is negative. Depth
+    // is invariant and subsequent pairs are always down then up.
+    let scale = runs[0].signum() / duration;
+    let mut top = runs[0].mul_add(scale, prev).min(1.);
+    let mut n = 0;
+    let mut sum = 0.;
+    let mut step = |x: f64, up: bool| {
+        let v = x.mul_add(scale, top);
+        let next = if up { v.min(1.) } else { v.max(0.) };
+        loop {
+            let d = top - prev;
+            let shorter = if up { next < prev } else { next > prev };
+            if shorter {
+                stack[n] = prev;
+                n += 1;
+                prev = top;
+                break;
+            }
+            if n == 0 {
+                sum += 0.5 * d * d;
+                prev = top;
+                break;
+            }
+            sum += d * d;
+            n -= 1;
+            prev = stack[n];
+            if n == 0 {
+                break;
+            }
+            top = prev;
+            n -= 1;
+            prev = stack[n];
+        }
+        top = next;
+    };
+    let (pairs, tail) = runs[1..].as_chunks::<2>();
+    for pair in pairs {
+        step(pair[0], false);
+        step(pair[1], true);
+    }
+    if let [last] = tail {
+        step(*last, false);
+    }
+    let d = top - prev;
+    sum += 0.5 * d * d;
+    for &v in stack[..n].iter().rev() {
+        let d = prev - v;
+        sum += 0.5 * d * d;
+        prev = v;
+    }
+    sum
+}
+
+// Keep only unresolved turns. The last point of a monotone excursion is
+// provisional, but any ranges already spanned by it stay closed.
+pub(crate) fn advance(open: &mut Vec<f64>, v: f64) {
+    let n = open.len();
+    if open[n - 1] == v {
+        return;
+    }
+    if n >= 2 && (open[n - 1] > open[n - 2]) == (v > open[n - 1]) {
+        open.pop();
+    }
+    while open.len() >= 2 {
+        let n = open.len();
+        if (open[n - 1] - open[n - 2]).abs() > (v - open[n - 1]).abs() {
+            break;
+        }
+        if n == 2 {
+            open[0] = open[1];
+            open.pop();
+            break;
+        }
+        open.truncate(n - 2);
+    }
+    open.push(v);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unresolved_history_preserves_incremental_cost() {
+        let mut scratch = [0.; 10];
+        let mut cost = |x: &[f64]| squared_ranges(x, &mut scratch);
+        for mut code in 0..4096 {
+            let mut x = [0.; 8];
+            let mut open = vec![0.];
+            for v in &mut x[1..7] {
+                *v = (code % 4) as f64 / 4.;
+                code /= 4;
+                advance(&mut open, *v);
+            }
+            let fixed = cost(&x[..7]) - cost(&open);
+            for i in 0..5 {
+                x[7] = i as f64 / 4.;
+                open.push(x[7]);
+                assert_eq!(cost(&x), fixed + cost(&open));
+                open.pop();
+            }
+        }
+    }
 }

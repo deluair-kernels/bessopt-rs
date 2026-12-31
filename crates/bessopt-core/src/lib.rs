@@ -56,7 +56,7 @@ impl Aging {
     }
     pub fn temperature(self, start: f64, ambient: f64, loss_mw: f64, h: f64) -> f64 {
         let steady = ambient + self.thermal_k_per_mw * loss_mw;
-        steady + (start - steady) * (-h / self.tau_hours).exp()
+        start + (start - steady) * (-h / self.tau_hours).exp_m1()
     }
 }
 fn positive(x: f64) -> bool {
@@ -84,7 +84,7 @@ pub fn augment(initial: f64, target: f64, block: f64, losses: &[f64]) -> Result<
             }
             live *= 1. - loss;
             let before_add_mwh = live;
-            let added_mwh = (((target - live) / block - 1e-10).ceil().max(0.)) * block;
+            let added_mwh = addition(live, target, block);
             live += added_mwh;
             installed += added_mwh;
             if !installed.is_finite() {
@@ -98,4 +98,54 @@ pub fn augment(initial: f64, target: f64, block: f64, losses: &[f64]) -> Result<
             })
         })
         .collect()
+}
+
+pub mod forecast;
+pub mod grid;
+
+fn addition(live: f64, target: f64, block: f64) -> f64 {
+    let count = ((target - live) / block).max(0.);
+    let nearest = count.round();
+    if (nearest - count).abs() <= 4. * f64::EPSILON * count {
+        nearest * block
+    } else {
+        count.ceil() * block
+    }
+}
+
+/// Apply age-specific annual losses to each installation separately.
+/// A year-end addition experiences the first loss in the following year.
+pub fn augment_vintages(
+    initial: f64,
+    target: f64,
+    block: f64,
+    loss_by_age: &[f64],
+) -> Result<Vec<Year>, String> {
+    if ![initial, target, block].into_iter().all(positive)
+        || loss_by_age.iter().any(|v| !(0.0..=1.).contains(v))
+    {
+        return Err("invalid capacity or age profile".into());
+    }
+    let mut cohorts = vec![initial];
+    let mut installed = initial;
+    let mut years = Vec::with_capacity(loss_by_age.len());
+    for year in 0..loss_by_age.len() {
+        for (vintage, remaining) in cohorts.iter_mut().enumerate() {
+            *remaining *= 1. - loss_by_age[year - vintage];
+        }
+        let live = cohorts.iter().sum();
+        let added = addition(live, target, block);
+        installed += added;
+        if !installed.is_finite() || !(live + added).is_finite() {
+            return Err("capacity overflow".into());
+        }
+        cohorts.push(added);
+        years.push(Year {
+            before_add_mwh: live,
+            added_mwh: added,
+            installed_mwh: installed,
+            soh: (live + added) / installed,
+        });
+    }
+    Ok(years)
 }
